@@ -2,7 +2,7 @@
 // @id              wechat-tray-icon
 // @name            WeChat Tray Icon
 // @description     Replace the WeChat system tray icon with a custom ICO file
-// @version         1.0.0
+// @version         1.1.1
 // @author          Q
 // @include         Weixin.exe
 // @include         WeChat.exe
@@ -30,8 +30,12 @@ the icon stays sharp at different display scaling levels.
 
 ## Notes
 
-- All tray icons created by the WeChat process are replaced, including unread
-  and blinking states. WeChat's unread visual cue will therefore be hidden.
+- WeChat flashes the tray icon for unread messages by alternating
+  `Shell_NotifyIconW(NIM_MODIFY)` between the real `HICON` and `hIcon = NULL`
+  every ~500 ms. Those `hIcon = NULL` frames are passed through unchanged, so
+  the custom icon flashes with the same rhythm as WeChat's own icon. Turn on
+  **Replace empty icon frames** to always show the custom icon instead (the
+  flash is then suppressed).
 - Changing the icon path takes effect the next time WeChat updates its tray
   icon, or after restarting WeChat.
 - An empty path restores WeChat's original tray icons. An invalid path keeps
@@ -45,6 +49,9 @@ the icon stays sharp at different display scaling levels.
 - IconPath: ""
   $name: Icon file
   $description: Full path to a custom .ico file, for example C:\Users\you\wechat-tray-icon\wc.ico. Leave empty to restore WeChat's original tray icons.
+- ReplaceNullIcon: 0
+  $name: Replace empty icon frames
+  $description: WeChat flashes its tray icon by sending a NULL icon every ~500 ms. Leave this off so the custom icon flashes too. Turn it on to always show the custom icon, which removes the flash.
 */
 // ==/WindhawkModSettings==
 
@@ -53,10 +60,17 @@ the icon stays sharp at different display scaling levels.
 #include <stddef.h>
 #include <wchar.h>
 
+// Windows 10 1703+; defined here as a fallback for older headers.
+#ifndef DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+#define DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 \
+    ((DPI_AWARENESS_CONTEXT)-4)
+#endif
+
 namespace {
 
 SRWLOCK g_iconLock = SRWLOCK_INIT;
 HICON g_icon = nullptr;
+bool g_replaceNullIcon = false;
 
 using Shell_NotifyIconW_t = decltype(&Shell_NotifyIconW);
 Shell_NotifyIconW_t g_shellNotifyIconWOrig = nullptr;
@@ -98,14 +112,32 @@ HICON LoadTrayIcon(PCWSTR rawPath) {
         finalPath = expanded;
     }
 
-    // Pick the tray's small icon size for the current system DPI.
-    int cx = GetSystemMetrics(SM_CXSMICON);
-    int cy = GetSystemMetrics(SM_CYSMICON);
-
+    // Pick the tray's small icon size for the real system DPI. Windhawk may
+    // run this code on a thread whose DPI awareness differs from the UI
+    // thread's: when the mod is injected at process start, the app has not
+    // set its DPI awareness yet, so metrics are virtualized to 96 DPI / 16x16.
+    // LoadImageW would then pick a smaller ICO frame and the taskbar would
+    // stretch it to the physical tray size, making the icon look blurry.
+    // Query the metrics in an explicitly per-monitor-aware context and restore
+    // the previous context afterwards.
+    using SetThreadDpiAwarenessContext_t =
+        DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
     using GetSystemMetricsForDpi_t = UINT(WINAPI*)(int, UINT);
+    static SetThreadDpiAwarenessContext_t pSetThreadDpiAwarenessContext =
+        reinterpret_cast<SetThreadDpiAwarenessContext_t>(GetProcAddress(
+            GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"));
     static GetSystemMetricsForDpi_t pGetSystemMetricsForDpi =
         reinterpret_cast<GetSystemMetricsForDpi_t>(GetProcAddress(
             GetModuleHandleW(L"user32.dll"), "GetSystemMetricsForDpi"));
+
+    DPI_AWARENESS_CONTEXT oldDpiContext = nullptr;
+    if (pSetThreadDpiAwarenessContext) {
+        oldDpiContext = pSetThreadDpiAwarenessContext(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
     if (pGetSystemMetricsForDpi) {
         HDC hdc = GetDC(nullptr);
         if (hdc) {
@@ -120,13 +152,9 @@ HICON LoadTrayIcon(PCWSTR rawPath) {
         }
     }
 
-    if (cx <= 0) {
-        cx = 16;
+    if (pSetThreadDpiAwarenessContext && oldDpiContext) {
+        pSetThreadDpiAwarenessContext(oldDpiContext);
     }
-    if (cy <= 0) {
-        cy = 16;
-    }
-
     HICON icon = static_cast<HICON>(LoadImageW(
         nullptr, finalPath, IMAGE_ICON, cx, cy, LR_LOADFROMFILE | LR_DEFAULTCOLOR));
     if (!icon) {
@@ -141,10 +169,12 @@ HICON LoadTrayIcon(PCWSTR rawPath) {
 void ApplySettings() {
     PCWSTR rawPath = Wh_GetStringSetting(L"IconPath");
     const bool hasPath = rawPath && rawPath[0];
+    const bool replaceNullIcon = Wh_GetIntSetting(L"ReplaceNullIcon") != 0;
     HICON newIcon = hasPath ? LoadTrayIcon(rawPath) : nullptr;
 
     HICON oldIcon = nullptr;
     AcquireSRWLockExclusive(&g_iconLock);
+    g_replaceNullIcon = replaceNullIcon;
     // A failed load keeps the previously working icon. An empty path disables
     // the replacement so WeChat's own icons are passed through again.
     if (newIcon || !hasPath) {
@@ -178,7 +208,14 @@ BOOL WINAPI Shell_NotifyIconW_hook(DWORD dwMessage,
 
     BOOL result;
     AcquireSRWLockShared(&g_iconLock);
-    if (g_icon) {
+    // WeChat (observed on 4.2.1.52) flashes the tray icon for unread messages
+    // by alternating Shell_NotifyIconW(NIM_MODIFY) between the real icon and a
+    // NULL icon every ~500 ms. The NULL hIcon is the "icon hidden" half of
+    // that flash, so pass it through unchanged unless the user explicitly asks
+    // for it to be replaced.
+    const bool isEmptyFlashFrame =
+        lpData->hIcon == nullptr && !g_replaceNullIcon;
+    if (g_icon && !isEmptyFlashFrame) {
         // Work on a copy so the caller's structure is never modified.
         NOTIFYICONDATAW nid = {};
         memcpy(&nid, lpData, lpData->cbSize);

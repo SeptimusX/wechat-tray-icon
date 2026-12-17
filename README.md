@@ -17,13 +17,24 @@
 ## 原理
 
 mod 只注入 `Weixin.exe` 和 `WeChat.exe`，在进程内 hook `Shell_NotifyIconW`。  
-当微信调用 `NIM_ADD` / `NIM_MODIFY` 且带有 `NIF_ICON` 时，把 `NOTIFYICONDATAW.hIcon` 替换为从 ICO 加载的 `HICON`，其余字段和调用原样转发。
+当微信调用 `NIM_ADD` / `NIM_MODIFY` 且带有 `NIF_ICON` 时，把非空的 `NOTIFYICONDATAW.hIcon` 替换为从 ICO 加载的 `HICON`，其余字段和调用原样转发；`hIcon` 为空的帧原样放行（见下面“未读闪烁”）。
 
 - 无需手动配置“自定义进程包含列表”，mod 已通过 `@include` 限定目标进程。
-- 会按系统 DPI 选择托盘小图标尺寸，并保留 ICO 的多尺寸信息。
+- 会按系统 DPI 选择托盘小图标尺寸（例如 125% 缩放下为 20 px），并保留 ICO 的多尺寸信息；查询尺寸时会临时切到 per-monitor DPI 上下文，避免在微信启动早期注入（进程尚未设置 DPI 感知）时按 96 DPI 取到 16 px 帧、再被任务栏放大导致发虚。
 - 路径支持环境变量、首尾空白和引号；空路径恢复微信原图标；无效路径保留上一次可用的图标。
 
-针对微信 **4.1.7.59（`Weixin.exe`）** 编写，目标列表中同时包含旧版 `WeChat.exe`。
+### 未读闪烁
+
+实测微信 4.2.1.52 的托盘“闪烁”不是换图，而是主进程每约 500 ms 调用一次
+`Shell_NotifyIconW(NIM_MODIFY)`，在同一个 `HICON` 与 `hIcon = NULL` 之间交替
+（实测间隔 484–516 ms；`uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP`，
+`uID = 0`，`cbSize = 976`，回调消息 `0x8385`，`szTip` 每次重复“微信”）。
+`hIcon = NULL` 的那半帧会让图标暂时不显示，于是形成“闪”；该节奏由 Qt 事件循环的定时器驱动。
+
+mod 默认放行 `hIcon = NULL` 的帧，因此自定义图标会以同样节奏闪烁（亮 500 ms / 灭 500 ms），
+未读提示得以保留。若希望自定义图标常亮不闪，可在 mod 设置中打开 **Replace empty icon frames**。
+
+针对微信 **4.x（`Weixin.exe`，已在 4.2.1.52 上验证）** 编写，目标列表中同时包含旧版 `WeChat.exe`。
 
 ## 安装
 
@@ -37,7 +48,8 @@ mod 只注入 `Weixin.exe` 和 `WeChat.exe`，在进程内 hook `Shell_NotifyIco
 
 ## 注意
 
-- 目前微信进程创建的所有托盘图标状态（包括未读和闪烁）都会被替换成同一个图标，因此未读的视觉提示会消失。
+- 未读闪烁依赖微信的“空图标帧”：主进程每约 500 ms 用 `NIM_MODIFY` 在正常图标与 `hIcon = NULL` 之间切换；mod 默认放行 `hIcon = NULL` 的帧，所以自定义图标会按同样节奏闪烁，未读提示得以保留。
+- 若在 mod 设置里打开 **Replace empty icon frames**，所有帧都会显示自定义图标，未读闪烁会消失。
 - 修改图标路径后，需要等微信下次更新托盘图标，或直接重启微信，才会稳定生效。
 - 只替换系统托盘图标，不替换微信窗口图标或 `Weixin.exe` 的图标。
 - 图标是白色的，在深色任务栏上效果最好；浅色任务栏上对比度较低。
